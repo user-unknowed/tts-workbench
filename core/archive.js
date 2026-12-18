@@ -43,16 +43,6 @@ export function assertInside(dir, target) {
   return resolved;
 }
 
-/** 门禁检查：审查必须全部通过 */
-export function gateCheck(review) {
-  if (!review || !Array.isArray(review.failedIds) || review.failedIds.length > 0) {
-    const ids = review?.failedIds?.join(",") ?? "unknown";
-    const err = new Error(`审查未通过，拒绝落盘（失败项：${ids}）`);
-    err.code = "GATE_FAILED";
-    throw err;
-  }
-}
-
 export function writeJsonAtomic(file, data) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
@@ -86,9 +76,8 @@ export function savePresets(presetsFile, presets) {
   writeJsonAtomic(presetsFile, { presets });
 }
 
-/** 落盘：仅当审查通过；输出目录必须已存在 */
-export function archive({ srcFile, outputDir, name, review }) {
-  gateCheck(review);
+/** 落盘：输出目录必须已存在，目标路径必须位于输出目录内 */
+export function archive({ srcFile, outputDir, name }) {
   const dir = path.resolve(outputDir);
   if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) {
     throw new Error(`输出目录不存在：${dir}`);

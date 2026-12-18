@@ -117,7 +117,7 @@ export function computeGap({ mode, gapSeconds, targetSeconds, paraExtra, clips, 
   return { ...base, gap: 0, paraExtra: 0 };
 }
 
-export async function build({ clips, gap, paraExtra, atempo = 1, outFile, workDir }) {
+export async function build({ clips, gap, paraExtra, atempo = 1, eq = null, outFile, workDir }) {
   if (!clips.length) throw new Error("没有可拼接的音频片段");
   const sr = clips[0].sampleRate;
   const ch = clips[0].channels;
@@ -172,6 +172,8 @@ export async function build({ clips, gap, paraExtra, atempo = 1, outFile, workDi
 
   const post = [];
   if (Math.abs(atempo - 1) > 1e-3) post.push(`atempo=${atempo.toFixed(5)}`);
+  if (eq && Math.abs(Number(eq.bass) || 0) >= 0.5) post.push(`bass=g=${Number(eq.bass)}:f=110:w=0.7`);
+  if (eq && Math.abs(Number(eq.treble) || 0) >= 0.5) post.push(`treble=g=${Number(eq.treble)}:f=3000:w=0.7`);
   post.push("loudnorm=I=-16:TP=-1.5:LRA=11", "aresample=44100", "aformat=channel_layouts=stereo");
 
   const inputs = chunkFiles.flatMap((f) => ["-i", f]);

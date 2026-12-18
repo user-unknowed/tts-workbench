@@ -16,6 +16,9 @@
     volume: '<path d="M4 9.5v5h3.5L12 18V6L7.5 9.5z"/><path d="M15.5 9a4 4 0 0 1 0 6"/><path d="M18 6.5a7.5 7.5 0 0 1 0 11"/>',
     folder: '<path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2.2h7a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/>',
     chevron: '<path d="M9 5l7 7-7 7"/>',
+    mic: '<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v3"/>',
+    stop: '<rect x="6" y="6" width="12" height="12" rx="2"/>',
+    upload: '<path d="M12 16V5"/><path d="M7.5 9.5 12 5l4.5 4.5"/><path d="M4.5 19h15"/>',
   };
 
   function icon(name, size = 17, sw = 1.8) {
@@ -26,6 +29,7 @@
   const STORAGE_KEY = "tts-workbench-prefs-v1";
   const DEFAULT_PARAMS = {
     voice: "zh-CN-YunxiNeural",
+    profileId: null,
     rate: 1,
     pauseMode: "fixed",
     gapSeconds: 1.5,
@@ -39,6 +43,7 @@
     health: null,
     voices: [],
     presets: [],
+    profiles: [],
     jobs: [],
     details: {},
     expanded: new Set(),
@@ -48,6 +53,7 @@
     params: { ...DEFAULT_PARAMS },
     pollTimer: null,
     submitting: false,
+    learn: { blob: null, url: "", mediaRecorder: null, recording: false, seconds: 0, timer: null, busy: false },
   };
 
   /* ---------------- 工具 ---------------- */
@@ -174,6 +180,14 @@
       toast(`预设加载失败：${e.message}`, true);
     }
   }
+  async function loadProfiles() {
+    try {
+      const d = await api("/api/profiles");
+      state.profiles = d.profiles || [];
+    } catch (e) {
+      toast(`声音画像加载失败：${e.message}`, true);
+    }
+  }
   async function loadJobs() {
     try {
       const d = await api("/api/jobs");
@@ -221,6 +235,7 @@
     const items = [
       { key: "new", label: "新建", icon: "plus" },
       { key: "jobs", label: "队列与历史", icon: "list", badge: activeCount() },
+      { key: "profiles", label: "声音学习", icon: "mic" },
       { key: "presets", label: "预设", icon: "sliders" },
     ];
     $("#nav").innerHTML = items
@@ -262,6 +277,7 @@
     const main = $("#main");
     if (state.view === "new") renderNew(main);
     else if (state.view === "jobs") renderJobs(main);
+    else if (state.view === "profiles") renderProfiles(main);
     else renderPresets(main);
   }
 
@@ -295,13 +311,21 @@
     const presetOpts = state.presets.length
       ? state.presets.map((x) => `<option value="${esc(x.id)}">${esc(x.name)}</option>`).join("")
       : `<option value="">（暂无预设）</option>`;
+    const activeProfile = state.profiles.find((x) => x.id === p.profileId) || null;
+    const profileOpts = [
+      `<option value="">不使用画像（手动选音色）</option>`,
+      ...state.profiles.map(
+        (x) =>
+          `<option value="${esc(x.id)}"${x.id === p.profileId ? " selected" : ""}>${esc(x.name)}（${esc(x.fit.friendlyName)}${x.fit.pitch ? " · 音高 " + x.fit.pitch : ""}）</option>`
+      ),
+    ].join("");
     const s = statsHtml();
 
     main.innerHTML = `
       <div class="view-head">
         <div>
           <h1 class="view-title">新建任务</h1>
-          <div class="view-sub">粘贴文稿 → 设定音色与语速 → 提交。自动审查全部通过后才会落盘到录音目录。</div>
+          <div class="view-sub">粘贴文稿 → 设定音色（或套用学习到的声音）与语速 → 提交，合成完成后直接保存到输出目录。</div>
         </div>
       </div>
       <div class="grid-2">
@@ -353,10 +377,19 @@
                 <button class="btn sm" id="save-preset-btn">存为预设</button>
               </div>
             </div>
+            <div class="field" style="margin-bottom:12px">
+              <label for="profile-select">声音画像（学习到的声音）</label>
+              <select id="profile-select">${profileOpts}</select>
+              ${
+                activeProfile
+                  ? `<div class="hint">自动匹配：${esc(activeProfile.fit.friendlyName)}（${activeProfile.fit.gender === "male" ? "男声" : "女声"}）· 音高 ${activeProfile.fit.pitch ?? "原声"} · 均衡 低音 ${activeProfile.fit.eq.bass}dB / 高音 ${activeProfile.fit.eq.treble}dB · 建议倍速 ${activeProfile.fit.rateHint}×</div>`
+                  : `<div class="hint">到「声音学习」上传或录制一段人声即可创建画像。</div>`
+              }
+            </div>
             <div class="form-grid">
               <div class="field" style="grid-column:1/-1">
-                <label for="voice">音色</label>
-                <select id="voice">${voiceOpts.join("")}</select>
+                <label for="voice">音色${activeProfile ? "（由声音画像自动匹配）" : ""}</label>
+                <select id="voice"${activeProfile ? " disabled" : ""}>${voiceOpts.join("")}</select>
               </div>
               <div class="field" style="grid-column:1/-1">
                 <label>倍速（0.5 ~ 2.0）</label>
@@ -415,6 +448,17 @@
     });
     $("#job-name").addEventListener("input", (e) => (state.name = e.target.value));
 
+    $("#profile-select").addEventListener("change", (e) => {
+      const id = e.target.value || null;
+      state.params.profileId = id;
+      const prof = state.profiles.find((x) => x.id === id);
+      if (prof) {
+        state.params.voice = prof.fit.voice;
+        state.params.rate = prof.fit.rateHint;
+      }
+      savePrefs();
+      renderNew(main);
+    });
     $("#voice").addEventListener("change", (e) => {
       state.params.voice = e.target.value;
       savePrefs();
@@ -571,8 +615,7 @@
     starting: "准备中",
     synthesizing: "合成语音",
     building: "拼接与混音",
-    reviewing: "自动审查",
-    archiving: "归档落盘",
+    archiving: "保存文件",
   };
 
   function progressInfo(job) {
@@ -582,8 +625,7 @@
     let percent = 0;
     if (job.status === "succeeded") percent = 100;
     else if (pr.stage === "synthesizing" && total > 0) percent = Math.round((done / total) * 80);
-    else if (pr.stage === "building") percent = 80 + (done >= total && total > 0 ? 8 : 2);
-    else if (pr.stage === "reviewing") percent = 90 + (done >= total && total > 0 ? 5 : 2);
+    else if (pr.stage === "building") percent = 80 + (done >= total && total > 0 ? 15 : 2);
     else if (pr.stage === "archiving") percent = 97;
     const text =
       pr.stage === "synthesizing" && total
@@ -595,10 +637,11 @@
   function jobCardHtml(job) {
     const expanded = state.expanded.has(job.id);
     const params = job.params || {};
-    const m = job.reviewSummary?.metrics;
+    const m = job.metrics;
+    const voiceLabel = job.voiceUsed || params.voice || "";
     const meta = [
       `创建 ${fmtTime(job.createdAt)}`,
-      `音色 ${esc(String(params.voice || "").replace(/^zh-CN-/, ""))}`,
+      job.profileName ? `画像 ${esc(job.profileName)}（${esc(String(voiceLabel).replace(/^zh-CN-/, ""))}）` : `音色 ${esc(String(voiceLabel).replace(/^zh-CN-/, ""))}`,
       `倍速 ${Number(params.rate || 1).toFixed(2)}×`,
       params.pauseMode === "target"
         ? `目标 ${params.targetSeconds}s`
@@ -606,7 +649,6 @@
           ? `停顿 ${params.gapSeconds}s`
           : "自然停顿",
       m?.duration ? `成片 ${fmtDuration(m.duration)}` : "",
-      m?.articulationCps ? `发音 ${m.articulationCps} 字/秒` : "",
     ].filter(Boolean);
 
     const busy = job.status === "queued" || job.status === "running";
@@ -644,10 +686,11 @@
   }
 
   function detailHtml(job) {
-    const d = state.details[job.id];
     const params = job.params || {};
+    const m = job.metrics;
     const paramGrid = `<div class="detail-grid">
-      <div><span class="k">音色：</span><span class="v">${esc(params.voice)}</span></div>
+      <div><span class="k">音色：</span><span class="v">${esc(job.voiceUsed || params.voice || "—")}${job.pitchUsed ? `（音高 ${esc(job.pitchUsed)}）` : ""}</span></div>
+      <div><span class="k">声音画像：</span><span class="v">${esc(job.profileName || "未使用")}</span></div>
       <div><span class="k">倍速：</span><span class="v">${Number(params.rate).toFixed(2)}×</span></div>
       <div><span class="k">停顿方式：</span><span class="v">${
         params.pauseMode === "target" ? `目标总时长 ${params.targetSeconds}s` : params.pauseMode === "fixed" ? `固定句间 ${params.gapSeconds}s` : "自然停顿"
@@ -655,26 +698,13 @@
       <div><span class="k">段落额外停顿：</span><span class="v">${Number(params.paraExtra)}s</span></div>
       <div><span class="k">输出目录：</span><span class="v">${esc(params.outputDir || "默认录音目录")}</span></div>
       <div><span class="k">产物文件：</span><span class="v">${esc(job.outputFile ? baseName(job.outputFile) : "—")}</span></div>
+      ${m?.duration ? `<div><span class="k">成片时长：</span><span class="v">${m.duration}s（${fmtDuration(m.duration)}）</span></div>` : ""}
       ${job.analysis ? `<div><span class="k">字数：</span><span class="v">${job.analysis.chars}</span></div><div><span class="k">段落 / 句子：</span><span class="v">${job.analysis.paragraphs} / ${job.analysis.sentences}</span></div>` : ""}
     </div>`;
 
     let sections = "";
     if (job.status === "succeeded" && job.outputFile) {
       sections += `<div><div class="detail-section-title">试听</div><audio controls preload="none" src="/api/jobs/${job.id}/audio"></audio></div>`;
-    }
-    if (d?.review) {
-      const r = d.review;
-      const items = r.items
-        .map(
-          (it) => `<div class="check-item ${it.pass ? "pass" : "fail"}">
-            <span class="mark">${it.pass ? "✓" : "✗"}</span>
-            <div><div class="c-name">${it.id}. ${esc(it.name)}</div><div class="c-detail">${esc(JSON.stringify(it.detail))}</div></div>
-          </div>`
-        )
-        .join("");
-      sections += `<div><div class="detail-section-title">审查明细（${r.passed}/${r.total} 通过）</div><div class="check-list" style="margin-top:6px">${items}</div></div>`;
-    } else if (d) {
-      sections += `<div class="detail-section-title">审查明细：尚未生成（${STATUS_LABEL[job.status] || job.status}）</div>`;
     }
     if (job.error) {
       sections += `<div class="banner error">${icon("alert", 15)}<span>${esc(job.error)}</span></div>`;
@@ -752,6 +782,202 @@
       } catch (err) {
         toast(err.message, true);
       }
+    });
+  }
+
+  /* ---------------- 视图：声音学习 ---------------- */
+  function fitSummary(fit) {
+    const eqParts = [];
+    if (fit?.eq) {
+      if (fit.eq.bass) eqParts.push(`低音 ${fit.eq.bass > 0 ? "+" : ""}${fit.eq.bass}dB`);
+      if (fit.eq.treble) eqParts.push(`高音 ${fit.eq.treble > 0 ? "+" : ""}${fit.eq.treble}dB`);
+    }
+    return `${fit.friendlyName}（${fit.gender === "male" ? "男声" : "女声"}）· 音高 ${fit.pitch ?? "原声"} · ${eqParts.length ? eqParts.join(" / ") : "均衡默认"} · 建议倍速 ${fit.rateHint}×`;
+  }
+
+  function stopRecording() {
+    const l = state.learn;
+    if (l.mediaRecorder && l.mediaRecorder.state !== "inactive") l.mediaRecorder.stop();
+  }
+
+  function renderProfiles(main) {
+    const l = state.learn;
+    main.innerHTML = `
+      <div class="view-head">
+        <div>
+          <h1 class="view-title">声音学习</h1>
+          <div class="view-sub">上传或录制一段清晰人声（建议 5~30 秒、尽量无背景噪声），系统分析音高、语速与音色亮度，并匹配最接近的内置音色及音高/均衡调整。</div>
+        </div>
+        <button class="btn" id="refresh-profiles-btn">${icon("refresh", 15)} 刷新</button>
+      </div>
+      <div class="card">
+        <h2 class="card-title">${icon("mic", 16)} 学习新声音</h2>
+        <div class="banner info">${icon("alert", 15)}<span>本地声学音色拟合：分析录音的基频、语速、频谱亮度与响度，自动选择最接近的 Edge 音色并用音高、均衡、语速微调贴近原声。它不是神经网络声音克隆，不会变成与本人一模一样的声音。</span></div>
+        <div class="form-grid">
+          <div class="field">
+            <label for="profile-name">画像名称</label>
+            <input id="profile-name" type="text" placeholder="例如：我的旁白声" value="${esc(l.name || "")}" />
+          </div>
+          <div class="field">
+            <label>参考录音</label>
+            <div class="btn-row">
+              <label class="btn" style="margin:0">${icon("upload", 15)} 选择音频文件<input id="profile-file" type="file" accept="audio/*" style="display:none" /></label>
+              <button class="btn${l.recording ? " danger" : ""}" id="rec-btn" type="button">${icon(l.recording ? "stop" : "mic", 15)} ${l.recording ? `停止录音（${l.seconds}s）` : "开始录音"}</button>
+            </div>
+            <div class="hint">支持 mp3 / wav / m4a / webm / ogg；仅分析前 60 秒。</div>
+          </div>
+          <div class="field" style="grid-column:1/-1">
+            <label>试听所选录音</label>
+            ${l.url ? `<audio controls src="${l.url}"></audio>` : `<div class="hint">还没有选择或录制录音。</div>`}
+          </div>
+        </div>
+        <div class="btn-row" style="margin-top:12px">
+          <button class="btn primary" id="learn-btn"${l.busy || !l.blob ? " disabled" : ""}>${icon("check", 15)} ${l.busy ? "正在学习…" : "开始学习"}</button>
+          <button class="btn ghost" id="learn-clear-btn"${l.url ? "" : " disabled"}>清除选择</button>
+        </div>
+      </div>
+      <div class="card" style="margin-top:16px">
+        <h2 class="card-title">${icon("list", 16)} 我的声音画像 <span class="card-hint">共 ${state.profiles.length} 个</span></h2>
+        ${
+          state.profiles.length
+            ? `<div class="preset-list">
+                ${state.profiles
+                  .map(
+                    (x) => `<div class="preset-item">
+                      <div style="min-width:0;flex:1">
+                        <div class="preset-name">${esc(x.name)}</div>
+                        <div class="preset-desc">基频 ${x.metrics.f0} Hz（${x.metrics.f0Low}~${x.metrics.f0High} Hz，${x.metrics.gender === "male" ? "男声" : "女声"}）· 语速 ${x.metrics.syllableRate} 音节/秒 · 亮度 ${x.metrics.centroidHz} Hz · 响度 ${x.metrics.rmsDb} dB</div>
+                        <div class="preset-desc">匹配：${esc(fitSummary(x.fit))}</div>
+                      </div>
+                      <div class="preset-actions">
+                        <audio controls preload="none" src="/api/profiles/${x.id}/sample" style="width:170px;height:32px"></audio>
+                        <button class="btn sm" data-prof-use="${x.id}">用它新建任务</button>
+                        <button class="btn sm danger" data-prof-del="${x.id}">${icon("trash", 13)} 删除</button>
+                      </div>
+                    </div>`
+                  )
+                  .join("")}
+              </div>`
+            : `<div class="empty">还没有声音画像。选一段录音并点击「开始学习」。</div>`
+        }
+      </div>
+    `;
+
+    $("#refresh-profiles-btn").addEventListener("click", async () => {
+      await loadProfiles();
+      renderProfiles(main);
+    });
+    $("#profile-name").addEventListener("input", (e) => (l.name = e.target.value));
+    $("#profile-file").addEventListener("change", (e) => {
+      const f = e.target.files && e.target.files[0];
+      if (!f) return;
+      if (l.url) URL.revokeObjectURL(l.url);
+      l.blob = f;
+      l.url = URL.createObjectURL(f);
+      renderProfiles(main);
+    });
+    $("#rec-btn").addEventListener("click", async () => {
+      if (l.recording) {
+        stopRecording();
+        return;
+      }
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof MediaRecorder === "undefined") {
+        return toast("当前浏览器不支持录音，请改用「选择音频文件」", true);
+      }
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        const chunks = [];
+        const mr = new MediaRecorder(stream);
+        l.mediaRecorder = mr;
+        l.recording = true;
+        l.seconds = 0;
+        l.timer = setInterval(() => {
+          l.seconds++;
+          const b = $("#rec-btn");
+          if (b) b.innerHTML = `${icon("stop", 15)} 停止录音（${l.seconds}s）`;
+          if (l.seconds >= 60) stopRecording();
+        }, 1000);
+        mr.ondataavailable = (ev) => {
+          if (ev.data && ev.data.size) chunks.push(ev.data);
+        };
+        mr.onstop = () => {
+          clearInterval(l.timer);
+          l.timer = null;
+          l.recording = false;
+          stream.getTracks().forEach((t) => t.stop());
+          if (chunks.length) {
+            if (l.url) URL.revokeObjectURL(l.url);
+            l.blob = new Blob(chunks, { type: mr.mimeType || "audio/webm" });
+            l.url = URL.createObjectURL(l.blob);
+          }
+          renderProfiles(main);
+        };
+        mr.start();
+        renderProfiles(main);
+        toast("开始录音，再次点击按钮停止");
+      } catch (e) {
+        toast(`无法访问麦克风：${e.message}`, true);
+      }
+    });
+    $("#learn-clear-btn").addEventListener("click", () => {
+      if (l.url) URL.revokeObjectURL(l.url);
+      l.blob = null;
+      l.url = "";
+      renderProfiles(main);
+    });
+    $("#learn-btn").addEventListener("click", async () => {
+      if (!l.blob || l.busy) return;
+      l.busy = true;
+      renderProfiles(main);
+      try {
+        const name = (l.name || "").trim() || `我的声音_${new Date().toISOString().slice(0, 10)}`;
+        const res = await fetch(`/api/profiles?name=${encodeURIComponent(name)}`, {
+          method: "POST",
+          headers: { "Content-Type": l.blob.type || "application/octet-stream" },
+          body: l.blob,
+        });
+        const data = await res.json().catch(() => null);
+        if (!res.ok) throw new Error(data && data.error ? data.error : `学习失败（${res.status}）`);
+        state.profiles.push(data);
+        if (l.url) URL.revokeObjectURL(l.url);
+        l.blob = null;
+        l.url = "";
+        l.name = "";
+        toast(`学习完成：已匹配 ${data.fit.friendlyName}`);
+      } catch (e) {
+        toast(e.message, true);
+      } finally {
+        l.busy = false;
+        renderProfiles(main);
+      }
+    });
+    main.querySelectorAll("[data-prof-use]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const x = state.profiles.find((p) => p.id === btn.dataset.profUse);
+        if (!x) return;
+        state.params = { ...state.params, profileId: x.id, voice: x.fit.voice, rate: x.fit.rateHint };
+        savePrefs();
+        state.view = "new";
+        render();
+        toast(`已选择声音画像：${x.name}`);
+      });
+    });
+    main.querySelectorAll("[data-prof-del]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const x = state.profiles.find((p) => p.id === btn.dataset.profDel);
+        if (!x) return;
+        if (!window.confirm(`删除声音画像「${x.name}」？已用它生成的任务不受影响。`)) return;
+        try {
+          await api(`/api/profiles/${x.id}`, { method: "DELETE" });
+          state.profiles = state.profiles.filter((p) => p.id !== x.id);
+          if (state.params.profileId === x.id) state.params.profileId = null;
+          savePrefs();
+          renderProfiles(main);
+          toast("声音画像已删除");
+        } catch (e) {
+          toast(e.message, true);
+        }
+      });
     });
   }
 
@@ -839,7 +1065,7 @@
   async function init() {
     loadPrefs();
     render();
-    await Promise.all([loadHealth(), loadVoices(), loadPresets()]);
+    await Promise.all([loadHealth(), loadVoices(), loadPresets(), loadProfiles()]);
     await loadJobs();
     if (activeCount() > 0) ensurePolling();
     renderNav();

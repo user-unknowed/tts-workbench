@@ -13,6 +13,7 @@ export const PAUSE_MODES = ["natural", "fixed", "target"];
 export function defaultParams(outputDir) {
   return {
     voice: "zh-CN-YunxiNeural",
+    profileId: null,
     rate: 1,
     pauseMode: "fixed",
     gapSeconds: 1.5,
@@ -33,6 +34,7 @@ export function normalizeParams(input = {}, { outputDir } = {}) {
   const pauseMode = PAUSE_MODES.includes(input.pauseMode) ? input.pauseMode : d.pauseMode;
   return {
     voice: typeof input.voice === "string" && input.voice.trim() ? input.voice.trim() : d.voice,
+    profileId: typeof input.profileId === "string" && input.profileId.trim() ? input.profileId.trim() : null,
     rate: clampNumber(input.rate, d.rate, LIMITS.minRate, LIMITS.maxRate),
     pauseMode,
     gapSeconds: clampNumber(input.gapSeconds, d.gapSeconds, 0, LIMITS.maxGapSeconds),

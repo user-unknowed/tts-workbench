@@ -9,10 +9,11 @@ import { LIMITS, normalizeParams } from "../core/params.js";
 import { analyze } from "../core/text.js";
 import { listZhVoices, synthesizeSentences, fetchVoices } from "../core/tts.js";
 import { FFMPEG, FFPROBE, probe, measureClips, computeGap, build } from "../core/audio.js";
-import { review } from "../core/review.js";
+import { learnVoiceProfile } from "../core/voicelearn.js";
 import {
   archive,
   writeJsonAtomic,
+  readJson,
   loadHistory,
   saveHistory,
   loadPresets,
@@ -27,7 +28,9 @@ const DATA_DIR = process.env.TTS_DATA_DIR ? path.resolve(process.env.TTS_DATA_DI
 const WORK_DIR = process.env.TTS_WORK_DIR ? path.resolve(process.env.TTS_WORK_DIR) : path.join(ROOT, "work");
 const HISTORY_FILE = path.join(DATA_DIR, "history.json");
 const PRESETS_FILE = path.join(DATA_DIR, "presets.json");
+const PROFILES_FILE = path.join(DATA_DIR, "profiles.json");
 const VOICE_CACHE = path.join(DATA_DIR, "voices.cache.json");
+const BASES_CACHE = path.join(DATA_DIR, "voice-bases.json");
 const DEFAULT_OUTPUT_DIR = process.env.TTS_OUTPUT_DIR
   ? path.resolve(process.env.TTS_OUTPUT_DIR)
   : path.resolve(ROOT, "..", "录音");
@@ -35,32 +38,40 @@ const DEFAULT_OUTPUT_DIR = process.env.TTS_OUTPUT_DIR
 const HOST = process.env.HOST || "127.0.0.1";
 const PORT = Number(process.env.PORT) || 5173;
 const MAX_BODY = 2 * 1024 * 1024;
+const MAX_AUDIO_BODY = 30 * 1024 * 1024;
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 fs.mkdirSync(WORK_DIR, { recursive: true });
 if (process.env.TTS_OUTPUT_DIR) fs.mkdirSync(DEFAULT_OUTPUT_DIR, { recursive: true });
 
-/* ---------------- 任务流水线 ---------------- */
+/* ---------------- 声音画像存储 ---------------- */
 
-function reviewExpect(params, analysis) {
-  const rate = params.rate;
-  const speechSec = analysis.chars / (4.8 * rate);
-  const gaps = Math.max(0, analysis.sentences.length - 1);
-  const paraBreaks = analysis.sentences.filter((s, i) => i + 1 < analysis.sentences.length && analysis.sentences[i + 1].para !== s.para).length;
-  let expectedPause;
-  if (params.pauseMode === "target") expectedPause = Math.max(0, params.targetSeconds - speechSec);
-  else if (params.pauseMode === "fixed") expectedPause = gaps * params.gapSeconds + paraBreaks * params.paraExtra;
-  else expectedPause = gaps * 0.97;
-  const expectedTotal = speechSec + expectedPause;
-  const cpsCenter = 4.8 * rate;
+function loadProfiles() {
+  const data = readJson(PROFILES_FILE, { profiles: [] });
+  return Array.isArray(data.profiles) ? data.profiles : [];
+}
+function saveProfiles(profiles) {
+  writeJsonAtomic(PROFILES_FILE, { profiles });
+}
+function publicProfile(p) {
   return {
-    minDur: Math.max(0, expectedTotal * 0.75 - 3),
-    maxDur: expectedTotal * 1.25 + 3,
-    minArtCps: cpsCenter * 0.65,
-    maxArtCps: cpsCenter * 1.35,
-    maxSilence: Math.max(4, (params.pauseMode === "fixed" ? params.gapSeconds : 1.5) + params.paraExtra + 3),
+    id: p.id,
+    name: p.name,
+    createdAt: p.createdAt,
+    metrics: p.metrics,
+    fit: p.fit,
   };
 }
+function samplePathOf(profile) {
+  if (!profile?.sampleFile) return null;
+  const base = path.resolve(DATA_DIR, "voice-samples");
+  const file = path.resolve(DATA_DIR, profile.sampleFile);
+  const rel = path.relative(base, file);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return null;
+  return file;
+}
+
+/* ---------------- 任务流水线 ---------------- */
 
 async function runJob(job, ctx) {
   const workDir = path.join(WORK_DIR, job.id);
@@ -76,11 +87,24 @@ async function runJob(job, ctx) {
   };
   const params = job.params;
 
+  let profile = null;
+  if (params.profileId) {
+    profile = profiles.find((p) => p.id === params.profileId);
+    if (!profile) throw new Error("所选声音画像不存在，可能已被删除，请重新选择");
+  }
+  const voice = profile ? profile.fit.voice : params.voice;
+  const pitch = profile ? profile.fit.pitch ?? null : null;
+  const eq = profile ? profile.fit.eq ?? null : null;
+  job.voiceUsed = voice;
+  job.pitchUsed = pitch;
+  job.profileName = profile ? profile.name : null;
+
   ctx.progress({ stage: "synthesizing", done: 0, total: analysis.sentences.length });
   const synth = await synthesizeSentences({
     sentences: analysis.sentences,
-    voice: params.voice,
+    voice,
     rate: params.rate,
+    pitch,
     workDir,
     onProgress: (p) => ctx.progress({ stage: "synthesizing", ...p }),
     shouldAbort: ctx.shouldAbort,
@@ -98,34 +122,28 @@ async function runJob(job, ctx) {
 
   ctx.progress({ stage: "building", done: 0, total: 1 });
   const outFile = path.join(workDir, "out.mp3");
-  await build({ clips, gap: gapInfo.gap, paraExtra: gapInfo.paraExtra, atempo: synth.atempo, outFile, workDir });
+  await build({ clips, gap: gapInfo.gap, paraExtra: gapInfo.paraExtra, atempo: synth.atempo, eq, outFile, workDir });
   if (ctx.shouldAbort()) {
     const err = new Error("任务已取消");
     err.code = "CANCELLED";
     throw err;
   }
+  const info = await probe(outFile);
+  job.metrics = {
+    duration: +info.duration.toFixed(3),
+    chars: analysis.chars,
+    sentences: analysis.sentences.length,
+    paragraphs: analysis.paragraphs,
+  };
   ctx.progress({ stage: "building", done: 1, total: 1 });
 
-  ctx.progress({ stage: "reviewing", done: 0, total: 1 });
-  const expect = reviewExpect(params, analysis);
-  const reviewResult = await review({ file: outFile, manifest: synth.manifest, analysis, clips, expect });
-  fs.writeFileSync(path.join(workDir, "review.json"), JSON.stringify(reviewResult, null, 2));
-  job.review = reviewResult;
-  ctx.progress({ stage: "reviewing", done: 1, total: 1 });
-
-  if (reviewResult.failedIds.length > 0) {
-    const err = new Error(`审查未通过，未落盘（失败项：${reviewResult.failedIds.join("、")}）`);
-    err.code = "GATE_FAILED";
-    throw err;
-  }
-
   ctx.progress({ stage: "archiving", done: 0, total: 1 });
-  job.outputFile = archive({ srcFile: outFile, outputDir: params.outputDir, name: job.name, review: reviewResult });
+  job.outputFile = archive({ srcFile: outFile, outputDir: params.outputDir, name: job.name });
   ctx.progress({ stage: "archiving", done: 1, total: 1 });
   return {};
 }
 
-/* ---------------- 历史与队列 ---------------- */
+/* ---------------- 历史、画像与队列 ---------------- */
 
 const history = loadHistory(HISTORY_FILE);
 let dirty = false;
@@ -137,6 +155,8 @@ for (const job of history) {
   }
 }
 if (dirty) saveHistory(HISTORY_FILE, history);
+
+const profiles = loadProfiles();
 
 const queue = new JobQueue({
   runner: (job, ctx) => runJob(job, ctx),
@@ -160,7 +180,11 @@ function makeJob({ text, name, params }) {
     finishedAt: null,
     outputFile: null,
     error: null,
-    review: null,
+    metrics: null,
+    analysis: null,
+    voiceUsed: null,
+    pitchUsed: null,
+    profileName: null,
   };
 }
 
@@ -192,29 +216,32 @@ function sendJson(res, status, body) {
   res.end(data);
 }
 
-function readBody(req) {
+function readRawBody(req, limit) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
     req.on("data", (c) => {
       size += c.length;
-      if (size > MAX_BODY) {
+      if (size > limit) {
         reject(new Error("请求体过大"));
         req.destroy();
         return;
       }
       chunks.push(c);
     });
-    req.on("end", () => {
-      if (!chunks.length) return resolve({});
-      try {
-        resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")));
-      } catch {
-        reject(new Error("请求体不是合法 JSON"));
-      }
-    });
+    req.on("end", () => resolve(Buffer.concat(chunks)));
     req.on("error", reject);
   });
+}
+
+async function readBody(req) {
+  const raw = await readRawBody(req, MAX_BODY);
+  if (!raw.length) return {};
+  try {
+    return JSON.parse(raw.toString("utf8"));
+  } catch {
+    throw new Error("请求体不是合法 JSON");
+  }
 }
 
 function serveFile(req, res, file, contentType) {
@@ -258,9 +285,10 @@ function jobSummary(job) {
     error: job.error,
     params: job.params,
     analysis: job.analysis ?? null,
-    reviewSummary: job.review
-      ? { passed: job.review.passed, total: job.review.total, failedIds: job.review.failedIds, metrics: job.review.metrics }
-      : null,
+    metrics: job.metrics ?? null,
+    voiceUsed: job.voiceUsed ?? null,
+    pitchUsed: job.pitchUsed ?? null,
+    profileName: job.profileName ?? null,
   };
 }
 
@@ -292,6 +320,22 @@ async function checkHealth() {
   return result;
 }
 
+const AUDIO_EXT = {
+  "audio/webm": "webm",
+  "video/webm": "webm",
+  "audio/mpeg": "mp3",
+  "audio/mp3": "mp3",
+  "audio/wav": "wav",
+  "audio/x-wav": "wav",
+  "audio/wave": "wav",
+  "audio/mp4": "m4a",
+  "audio/x-m4a": "m4a",
+  "audio/m4a": "m4a",
+  "audio/ogg": "ogg",
+  "audio/flac": "flac",
+  "application/octet-stream": "bin",
+};
+
 async function handleApi(req, res, url) {
   const p = url.pathname;
   const method = req.method;
@@ -305,6 +349,61 @@ async function handleApi(req, res, url) {
       return sendJson(res, 200, await listZhVoices(VOICE_CACHE));
     } catch (e) {
       return sendJson(res, 502, { error: `音色列表获取失败：${e.message}` });
+    }
+  }
+
+  /* ---- 声音画像（声音学习） ---- */
+  if (p === "/api/profiles" && method === "GET") {
+    return sendJson(res, 200, { profiles: profiles.map(publicProfile) });
+  }
+  if (p === "/api/profiles" && method === "POST") {
+    let raw;
+    try {
+      raw = await readRawBody(req, MAX_AUDIO_BODY);
+    } catch (e) {
+      return sendJson(res, 413, { error: e.message });
+    }
+    if (!raw.length) return sendJson(res, 400, { error: "没有收到录音数据" });
+    const contentType = String(req.headers["content-type"] || "").split(";")[0].trim().toLowerCase();
+    const ext = AUDIO_EXT[contentType] || "bin";
+    const uploadsDir = path.join(WORK_DIR, "uploads");
+    fs.mkdirSync(uploadsDir, { recursive: true });
+    const tmpFile = path.join(uploadsDir, `learn-${crypto.randomUUID().slice(0, 8)}.${ext}`);
+    fs.writeFileSync(tmpFile, raw);
+    try {
+      const name = (url.searchParams.get("name") || "").trim().slice(0, 40) || "我的声音";
+      const profile = await learnVoiceProfile({
+        audioFile: tmpFile,
+        name,
+        workDir: WORK_DIR,
+        dataDir: DATA_DIR,
+        cacheFile: BASES_CACHE,
+      });
+      profiles.push(profile);
+      saveProfiles(profiles);
+      return sendJson(res, 201, publicProfile(profile));
+    } catch (e) {
+      return sendJson(res, 400, { error: `声音学习失败：${e.message}` });
+    } finally {
+      fs.rmSync(tmpFile, { force: true });
+    }
+  }
+  const profileMatch = /^\/api\/profiles\/([\w-]+)(?:\/(sample))?$/.exec(p);
+  if (profileMatch) {
+    const profile = profiles.find((x) => x.id === profileMatch[1]);
+    if (!profile) return sendJson(res, 404, { error: "声音画像不存在" });
+    if (profileMatch[2] === "sample" && method === "GET") {
+      const file = samplePathOf(profile);
+      if (!file || !fs.existsSync(file)) return sendJson(res, 404, { error: "原声样本不存在" });
+      return serveFile(req, res, file, "audio/mpeg");
+    }
+    if (!profileMatch[2] && method === "DELETE") {
+      const idx = profiles.findIndex((x) => x.id === profile.id);
+      profiles.splice(idx, 1);
+      saveProfiles(profiles);
+      const file = samplePathOf(profile);
+      if (file) fs.rmSync(file, { force: true });
+      return sendJson(res, 200, { ok: true });
     }
   }
 
@@ -369,7 +468,7 @@ async function handleApi(req, res, url) {
     if (!job) return sendJson(res, 404, { error: "任务不存在" });
 
     if (!action && method === "GET") {
-      return sendJson(res, 200, { ...jobSummary(job), text: job.text, review: job.review });
+      return sendJson(res, 200, { ...jobSummary(job), text: job.text });
     }
     if (action === "audio" && method === "GET") {
       if (!job.outputFile || !fs.existsSync(job.outputFile)) return sendJson(res, 404, { error: "音频文件不存在" });

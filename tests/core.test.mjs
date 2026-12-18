@@ -7,19 +7,51 @@ import path from "node:path";
 import { analyze, strip, splitSentences, estimateDuration } from "../core/text.js";
 import { normalizeParams, defaultParams } from "../core/params.js";
 import { computeGap } from "../core/audio.js";
-import { parseMp3Frames, parseVolume, parseSilences } from "../core/review.js";
+import { parseWav, analyzeSamples, fitVoice, CANDIDATE_VOICES } from "../core/voiceprint.js";
 import {
   sanitizeName,
   resolveTargetPath,
   assertInside,
-  gateCheck,
   archive,
   loadHistory,
   saveHistory,
 } from "../core/archive.js";
 import { JobQueue } from "../core/queue.js";
 
-const SAMPLE = "C:/Users/pc/AppData/Local/Temp/movie-tts/out_sent_15.mp3";
+/** 构造一个合成 WAV：基频 f0、带 2~6 次谐波与包络起伏，时长 seconds */
+function makeWav(samples, sampleRate) {
+  const dataSize = samples.length * 2;
+  const buf = Buffer.alloc(44 + dataSize);
+  buf.write("RIFF", 0, "latin1");
+  buf.writeUInt32LE(36 + dataSize, 4);
+  buf.write("WAVE", 8, "latin1");
+  buf.write("fmt ", 12, "latin1");
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20);
+  buf.writeUInt16LE(1, 22);
+  buf.writeUInt32LE(sampleRate, 24);
+  buf.writeUInt32LE(sampleRate * 2, 28);
+  buf.writeUInt16LE(2, 32);
+  buf.writeUInt16LE(16, 34);
+  buf.write("data", 36, "latin1");
+  buf.writeUInt32LE(dataSize, 40);
+  for (let i = 0; i < samples.length; i++) buf.writeInt16LE(samples[i], 44 + i * 2);
+  return buf;
+}
+
+function synthVoice({ f0, sampleRate = 16000, seconds = 2.5 }) {
+  const n = Math.floor(sampleRate * seconds);
+  const samples = new Int16Array(n);
+  for (let i = 0; i < n; i++) {
+    const t = i / sampleRate;
+    // 约 4 音节/秒的包络起伏，避免静音帧被漏掉
+    const env = 0.55 + 0.45 * Math.max(0, Math.sin(2 * Math.PI * 4 * t));
+    let v = 0;
+    for (let k = 1; k <= 5; k++) v += (1 / k) * Math.sin(2 * Math.PI * f0 * k * t);
+    samples[i] = Math.round((v / 2.2) * env * 12000);
+  }
+  return samples;
+}
 
 test("strip 去除空白与中文标点", () => {
   assert.equal(strip("你好，世界！\n“引号”——测试"), "你好世界引号测试");
@@ -56,14 +88,16 @@ test("estimateDuration：fixed 模式随停顿增长，target 模式等于目标
   assert.equal(target.total, 30);
 });
 
-test("normalizeParams 夹紧越界值与默认值", () => {
+test("normalizeParams 夹紧越界值与默认值，保留 profileId", () => {
   const d = defaultParams("E:/rec");
-  const p = normalizeParams({ rate: 9, gapSeconds: -3, pauseMode: "bad", paraExtra: 99 }, { outputDir: "E:/rec" });
+  const p = normalizeParams({ rate: 9, gapSeconds: -3, pauseMode: "bad", paraExtra: 99, profileId: " abc " }, { outputDir: "E:/rec" });
   assert.equal(p.rate, 2);
   assert.equal(p.gapSeconds, 0);
   assert.equal(p.pauseMode, d.pauseMode);
   assert.equal(p.paraExtra, 5);
   assert.equal(p.outputDir, "E:/rec");
+  assert.equal(p.profileId, "abc");
+  assert.equal(normalizeParams({}, { outputDir: "E:/rec" }).profileId, null);
 });
 
 test("computeGap：fixed 扣除首尾静音；target 求插入量；不可达抛错", () => {
@@ -108,22 +142,18 @@ test("sanitizeName / resolveTargetPath 冲突加序号 / assertInside 防越界"
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test("gateCheck / archive：审查未通过拒绝落盘", () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tts-gate-"));
+test("archive：不再有审查门控，直接落盘；输出目录必须存在", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tts-archive-"));
   const src = path.join(dir, "src.mp3");
   fs.writeFileSync(src, "abc");
   const outDir = path.join(dir, "out");
   fs.mkdirSync(outDir);
 
-  assert.throws(() => gateCheck({ failedIds: [4] }), /未通过/);
-  assert.throws(() => archive({ srcFile: src, outputDir: outDir, name: "x", review: { failedIds: [7] } }), /未通过/);
-  assert.equal(fs.readdirSync(outDir).length, 0);
-
-  const ok = archive({ srcFile: src, outputDir: outDir, name: "x", review: { failedIds: [] } });
-  assert.ok(fs.existsSync(ok));
+  const saved = archive({ srcFile: src, outputDir: outDir, name: "x" });
+  assert.ok(fs.existsSync(saved));
   assert.equal(fs.readdirSync(outDir).length, 1);
 
-  assert.throws(() => archive({ srcFile: src, outputDir: path.join(dir, "missing"), name: "x", review: { failedIds: [] } }), /不存在/);
+  assert.throws(() => archive({ srcFile: src, outputDir: path.join(dir, "missing"), name: "x" }), /不存在/);
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
@@ -203,24 +233,58 @@ test("JobQueue：失败任务标记 failed 且不阻塞后续", async () => {
   assert.equal(q.get("good").status, "succeeded");
 });
 
-test("审查解析器：MP3 帧/音量/静音（使用固定样本，如存在）", { skip: !fs.existsSync(SAMPLE) }, () => {
-  const buf = fs.readFileSync(SAMPLE);
-  const parsed = parseMp3Frames(buf);
-  assert.ok(parsed.frames > 1000);
-  assert.ok(Math.abs(parsed.duration - 164.075) < 0.5, `duration=${parsed.duration}`);
+test("voiceprint：WAV 解析与声学分析（低音男声 / 高音女声）", () => {
+  const sr = 16000;
+  for (const [f0, expectGender] of [
+    [120, "male"],
+    [220, "female"],
+  ]) {
+    const samples = synthVoice({ f0, sampleRate: sr });
+    const wav = makeWav(samples, sr);
+    const parsed = parseWav(wav);
+    assert.equal(parsed.sampleRate, sr);
+    assert.equal(parsed.channels, 1);
+    assert.equal(parsed.samples.length, samples.length);
 
-  assert.deepEqual(parseVolume("mean_volume: -21.9 dB\nmax_volume: -4.7 dB\n"), { mean: -21.9, max: -4.7 });
-  const sil = parseSilences("silence_start: 1.0\nsilence_end: 2.5 | silence_duration: 1.5\nsilence_start: 10\n", 20);
-  assert.deepEqual(sil, [
-    { start: 1, end: 2.5, duration: 1.5 },
-    { start: 10, end: 20, duration: 10 },
-  ]);
+    const m = analyzeSamples(parsed.samples, parsed.sampleRate);
+    assert.ok(Math.abs(m.f0 - f0) < 8, `f0=${m.f0} expect≈${f0}`);
+    assert.equal(m.gender, expectGender);
+    assert.ok(m.centroidHz > 200 && m.centroidHz < 8000, `centroid=${m.centroidHz}`);
+    assert.ok(m.syllableRate >= 2.2 && m.syllableRate <= 7.5, `rate=${m.syllableRate}`);
+    assert.ok(m.rmsDb < 0 && m.rmsDb > -60, `rmsDb=${m.rmsDb}`);
+  }
 });
 
-test("依赖方向：core/ 不引用 web/ 或 server/", () => {
+test("voiceprint：静音录音应报错", () => {
+  const sr = 16000;
+  const silent = new Int16Array(sr * 2);
+  assert.throws(() => analyzeSamples(silent, sr), /未检测到清晰人声/);
+});
+
+test("voiceprint：fitVoice 按性别与基频匹配音色并给出音高/均衡建议", () => {
+  const male = fitVoice({ gender: "male", f0: 150, centroidHz: 2100, syllableRate: 5.2 });
+  assert.equal(male.voice, "zh-CN-YunxiNeural");
+  assert.equal(male.pitch, "+3st"); // 150/128 ≈ +2.7 半音 → +3
+  assert.ok(male.pitchSemitones > 0);
+  assert.ok(male.rateHint >= 0.75 && male.rateHint <= 1.3);
+  assert.ok(male.eq.treble >= 0 && male.eq.treble <= 4);
+
+  const female = fitVoice({ gender: "female", f0: 220, centroidHz: 2000, syllableRate: 4.5 }, CANDIDATE_VOICES);
+  assert.ok(female.voice.includes("Xiao"));
+  assert.ok(female.pitchSemitones <= 0 || Math.abs(female.pitchSemitones) <= 1);
+  assert.ok(female.eq.treble <= 0);
+
+  const deep = fitVoice({ gender: "male", f0: 80, centroidHz: 1500, syllableRate: 3.0 });
+  assert.ok(deep.pitchSemitones >= -6 && deep.pitchSemitones <= 0);
+  assert.ok(deep.eq.treble <= 0 && deep.eq.bass >= 0);
+});
+
+test("依赖方向：core/ 不引用 web/ 或 server/，且已移除审查模块", () => {
   const coreDir = path.resolve("core");
-  for (const f of fs.readdirSync(coreDir)) {
+  const files = fs.readdirSync(coreDir);
+  for (const f of files) {
     const src = fs.readFileSync(path.join(coreDir, f), "utf8");
     assert.ok(!/from\s+["'][^"']*(web|server)\//.test(src), `${f} 不得引用 web/ 或 server/`);
   }
+  assert.ok(!files.includes("review.js"), "审查模块应已移除");
 });

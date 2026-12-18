@@ -53,9 +53,12 @@ export function resolveRate(requestedRate) {
   return { requested, serviceRate, atempo };
 }
 
-export async function synthesizeSentences({ sentences, voice, rate, workDir, onProgress, shouldAbort }) {
+export async function synthesizeSentences({ sentences, voice, rate, pitch, workDir, onProgress, shouldAbort }) {
   const { requested, serviceRate, atempo } = resolveRate(rate);
   fs.mkdirSync(workDir, { recursive: true });
+  const prosody = {};
+  if (serviceRate !== 1) prosody.rate = serviceRate;
+  if (pitch) prosody.pitch = pitch;
 
   const tts = new MsEdgeTTS({ connectionTimeoutMs: 20000, synthesisTimeoutMs: 120000 });
   await tts.setMetadata(voice || DEFAULT_VOICE, FORMAT, {
@@ -79,7 +82,7 @@ export async function synthesizeSentences({ sentences, voice, rate, workDir, onP
       let lastErr;
       for (let attempt = 1; attempt <= 3 && !done; attempt++) {
         try {
-          const res = await tts.toFile(dir, sentences[i].text, serviceRate === 1 ? undefined : { rate: serviceRate });
+          const res = await tts.toFile(dir, sentences[i].text, Object.keys(prosody).length ? prosody : undefined);
           manifest.push({
             index: i + 1,
             para: sentences[i].para,
@@ -106,7 +109,20 @@ export async function synthesizeSentences({ sentences, voice, rate, workDir, onP
   const manifestPath = path.join(workDir, "manifest.json");
   fs.writeFileSync(
     manifestPath,
-    JSON.stringify({ voice: voice || DEFAULT_VOICE, requestedRate: requested, serviceRate, atempo, sentences: manifest }, null, 2)
+    JSON.stringify({ voice: voice || DEFAULT_VOICE, requestedRate: requested, serviceRate, atempo, pitch: pitch ?? null, sentences: manifest }, null, 2)
   );
   return { manifest, manifestPath, serviceRate, atempo };
+}
+
+/** 合成一句固定探针文本，用于测量内置音色的基准声学特征 */
+export async function synthesizeProbe(voice, dir) {
+  fs.mkdirSync(dir, { recursive: true });
+  const tts = new MsEdgeTTS({ connectionTimeoutMs: 20000, synthesisTimeoutMs: 60000 });
+  try {
+    await tts.setMetadata(voice || DEFAULT_VOICE, FORMAT, { wordBoundaryEnabled: false, sentenceBoundaryEnabled: false });
+    const res = await tts.toFile(dir, "你好，欢迎使用语音工作站。这是一段用来测量音色特征的参考语音。");
+    return res.audioFilePath;
+  } finally {
+    tts.close();
+  }
 }
