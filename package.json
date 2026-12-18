@@ -1,0 +1,17 @@
+{
+  "name": "tts-workbench",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "个人语音工作站：文字转语音、自动审查、归档",
+  "scripts": {
+    "start": "node server/index.mjs",
+    "check": "node server/index.mjs --check",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "@ffmpeg-installer/ffmpeg": "^1.1.0",
+    "@ffprobe-installer/ffprobe": "^2.1.2",
+    "msedge-tts": "^2.1.1"
+  }
+}

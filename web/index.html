@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>语音工作站</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true"></div>
+        <div>
+          <div class="brand-title">语音工作站</div>
+          <div class="brand-sub">文字转语音 · 审查 · 归档</div>
+        </div>
+      </div>
+      <nav class="nav" id="nav"></nav>
+      <div class="health" id="health" title="依赖自检">
+        <span class="dot" id="health-dot"></span>
+        <span id="health-text">正在自检…</span>
+      </div>
+    </aside>
+    <main class="main" id="main"></main>
+  </div>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <script src="/app.js"></script>
+</body>
+</html>
