@@ -4,10 +4,11 @@
 
 A personal text-to-speech (TTS) workbench: paste a script → choose voice / speed / pauses (or apply a learned voice profile or preset) → queue synthesis → MP3 saved straight to the recordings directory → preview, inspect details, retry or delete.
 
-**GitHub Wiki (Chinese & English):** https://github.com/user-unknowed/tts-workbench/wiki
+**GitHub Wiki (Chinese & English):** https://github.com/user-unknowed/tts-workbench/wiki ｜ **Docs:** [中文](docs/wiki/Home.md) · [English](docs/wiki/Home-en.md)
 
 ## Contents
 
+- [Documentation (Chinese & English Wiki)](docs/wiki/Home-en.md)
 - [Latest Update (2026-12-18 · Permission Fix & Neural Voice Cloning)](#sec-update)
 - [Previous Update (2026-12-18): Voice Learning & Review Removal](#sec-update-prev)
 - [Requirements](#sec-requirements)

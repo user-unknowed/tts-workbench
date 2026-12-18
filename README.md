@@ -4,10 +4,11 @@
 
 个人文字转语音（TTS）工作站：粘贴文稿 → 选音色/倍速/停顿（或套用声音画像、预设）→ 排队合成 → 直接落盘到录音目录 → 可试听、查看详情、重做、删除。
 
-**GitHub 仓库：** https://github.com/user-unknowed/tts-workbench ｜ **GitHub Wiki（中英双语）：** https://github.com/user-unknowed/tts-workbench/wiki
+**GitHub 仓库：** https://github.com/user-unknowed/tts-workbench ｜ **GitHub Wiki（中英双语）：** https://github.com/user-unknowed/tts-workbench/wiki ｜ **文档：** [中文](docs/wiki/Home.md) · [English](docs/wiki/Home-en.md)
 
 ## 目录
 
+- [文档（中英双语 Wiki）](docs/wiki/Home.md)
 - [本次更新（2026-12-18 · 权限修复与神经网络克隆）](#sec-update)
 - [上次更新（2026-12-18）：声音学习与移除审查](#sec-update-prev)
 - [环境要求](#sec-requirements)
