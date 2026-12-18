@@ -1,6 +1,10 @@
 # 语音工作站
 
+中文 | [English](README.en.md)
+
 个人文字转语音（TTS）工作站：粘贴文稿 → 选音色/倍速/停顿（或套用声音画像、预设）→ 排队合成 → 直接落盘到录音目录 → 可试听、查看详情、重做、删除。
+
+**GitHub 仓库：** https://github.com/user-unknowed/tts-workbench ｜ **GitHub Wiki（中英双语）：** https://github.com/user-unknowed/tts-workbench/wiki
 
 ## 目录
 
