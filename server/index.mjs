@@ -3,13 +3,21 @@ import fs from "fs";
 import path from "path";
 import crypto from "crypto";
 import { fileURLToPath } from "url";
-import { execFileSync } from "child_process";
 
 import { LIMITS, normalizeParams } from "../core/params.js";
 import { analyze } from "../core/text.js";
 import { listZhVoices, synthesizeSentences, fetchVoices } from "../core/tts.js";
-import { FFMPEG, FFPROBE, probe, measureClips, computeGap, build } from "../core/audio.js";
-import { learnVoiceProfile } from "../core/voicelearn.js";
+import { probe, measureClips, computeGap, build } from "../core/audio.js";
+import { checkTools } from "../core/bin.js";
+import { learnVoiceProfile, saveSampleMp3 } from "../core/voicelearn.js";
+import {
+  NEURAL_PROVIDER,
+  NEURAL_MODEL,
+  createNeuralVoice,
+  getNeuralConfig,
+  resolveKey,
+  synthesizeNeuralSentences,
+} from "../core/neuralclone.js";
 import {
   archive,
   writeJsonAtomic,
@@ -53,11 +61,25 @@ function loadProfiles() {
 function saveProfiles(profiles) {
   writeJsonAtomic(PROFILES_FILE, { profiles });
 }
+function kindOf(p) {
+  return p && p.kind === "neural" ? "neural" : "acoustic";
+}
 function publicProfile(p) {
+  const kind = kindOf(p);
+  if (kind === "neural") {
+    return {
+      id: p.id,
+      name: p.name,
+      createdAt: p.createdAt,
+      kind: "neural",
+      neural: { provider: p.provider || NEURAL_PROVIDER, model: p.model || NEURAL_MODEL },
+    };
+  }
   return {
     id: p.id,
     name: p.name,
     createdAt: p.createdAt,
+    kind: "acoustic",
     metrics: p.metrics,
     fit: p.fit,
   };
@@ -92,23 +114,43 @@ async function runJob(job, ctx) {
     profile = profiles.find((p) => p.id === params.profileId);
     if (!profile) throw new Error("所选声音画像不存在，可能已被删除，请重新选择");
   }
-  const voice = profile ? profile.fit.voice : params.voice;
-  const pitch = profile ? profile.fit.pitch ?? null : null;
-  const eq = profile ? profile.fit.eq ?? null : null;
-  job.voiceUsed = voice;
-  job.pitchUsed = pitch;
-  job.profileName = profile ? profile.name : null;
+  const kind = profile ? kindOf(profile) : "acoustic";
+  let eq = null;
+  let synth;
 
   ctx.progress({ stage: "synthesizing", done: 0, total: analysis.sentences.length });
-  const synth = await synthesizeSentences({
-    sentences: analysis.sentences,
-    voice,
-    rate: params.rate,
-    pitch,
-    workDir,
-    onProgress: (p) => ctx.progress({ stage: "synthesizing", ...p }),
-    shouldAbort: ctx.shouldAbort,
-  });
+  if (kind === "neural") {
+    const key = jobKeys.get(job.id) || resolveKey("");
+    job.voiceUsed = `神经克隆（${profile.model || NEURAL_MODEL}）`;
+    job.pitchUsed = null;
+    job.profileName = profile.name;
+    synth = await synthesizeNeuralSentences({
+      sentences: analysis.sentences,
+      voiceUri: profile.voiceUri,
+      model: profile.model || NEURAL_MODEL,
+      apiKey: key,
+      rate: params.rate,
+      workDir,
+      onProgress: (p) => ctx.progress({ stage: "synthesizing", ...p }),
+      shouldAbort: ctx.shouldAbort,
+    });
+  } else {
+    const voice = profile ? profile.fit.voice : params.voice;
+    const pitch = profile ? profile.fit.pitch ?? null : null;
+    eq = profile ? profile.fit.eq ?? null : null;
+    job.voiceUsed = voice;
+    job.pitchUsed = pitch;
+    job.profileName = profile ? profile.name : null;
+    synth = await synthesizeSentences({
+      sentences: analysis.sentences,
+      voice,
+      rate: params.rate,
+      pitch,
+      workDir,
+      onProgress: (p) => ctx.progress({ stage: "synthesizing", ...p }),
+      shouldAbort: ctx.shouldAbort,
+    });
+  }
 
   const clips = await measureClips(synth.manifest);
   const gapInfo = computeGap({
@@ -158,9 +200,23 @@ if (dirty) saveHistory(HISTORY_FILE, history);
 
 const profiles = loadProfiles();
 
+// 神经克隆 API Key 仅保存在进程内存（按任务 id），不写入 history.json
+const jobKeys = new Map();
+function headerKey(req) {
+  return String(req.headers["x-neural-api-key"] || "").trim();
+}
+function attachKey(job, key) {
+  if (!key) return;
+  const prof = job.params?.profileId ? profiles.find((p) => p.id === job.params.profileId) : null;
+  if (prof && kindOf(prof) === "neural") jobKeys.set(job.id, key);
+}
+
 const queue = new JobQueue({
   runner: (job, ctx) => runJob(job, ctx),
-  onUpdate: () => saveHistory(HISTORY_FILE, history),
+  onUpdate: (job) => {
+    if (job && ["succeeded", "failed", "cancelled", "interrupted"].includes(job.status)) jobKeys.delete(job.id);
+    saveHistory(HISTORY_FILE, history);
+  },
 });
 for (const job of history) queue.jobs.push(job);
 
@@ -188,11 +244,12 @@ function makeJob({ text, name, params }) {
   };
 }
 
-function submit({ text, name, params }) {
+function submit({ text, name, params, neuralKey }) {
   if (typeof text !== "string" || !text.trim()) throw new Error("文稿不能为空");
   if (text.length > LIMITS.maxTextChars) throw new Error(`文稿过长（上限 ${LIMITS.maxTextChars} 字）`);
   if (analyze(text).sentences.length === 0) throw new Error("文稿没有可朗读的内容");
   const job = makeJob({ text, name, params });
+  attachKey(job, neuralKey);
   history.push(job);
   queue.add(job);
   saveHistory(HISTORY_FILE, history);
@@ -295,19 +352,19 @@ function jobSummary(job) {
 /* ---------------- 路由 ---------------- */
 
 async function checkHealth() {
-  const result = { node: true, ffmpeg: false, ffprobe: false, tts: false, ttsError: null };
-  try {
-    execFileSync(FFMPEG, ["-version"], { stdio: "ignore" });
-    result.ffmpeg = true;
-  } catch {
-    // 保持 false
-  }
-  try {
-    execFileSync(FFPROBE, ["-version"], { stdio: "ignore" });
-    result.ffprobe = true;
-  } catch {
-    // 保持 false
-  }
+  const tools = checkTools();
+  const result = {
+    node: true,
+    ffmpeg: tools.ffmpeg.ok,
+    ffprobe: tools.ffprobe.ok,
+    tts: false,
+    ttsError: null,
+    toolModes: { ffmpeg: tools.ffmpeg.mode, ffprobe: tools.ffprobe.mode },
+  };
+  const toolErrors = {};
+  if (tools.ffmpeg.error) toolErrors.ffmpeg = tools.ffmpeg.error;
+  if (tools.ffprobe.error) toolErrors.ffprobe = tools.ffprobe.error;
+  if (Object.keys(toolErrors).length) result.toolErrors = toolErrors;
   try {
     await Promise.race([
       fetchVoices(),
@@ -352,11 +409,19 @@ async function handleApi(req, res, url) {
     }
   }
 
-  /* ---- 声音画像（声音学习） ---- */
+  if (method === "GET" && p === "/api/neural/config") {
+    return sendJson(res, 200, getNeuralConfig());
+  }
+
+  /* ---- 声音画像（声音学习 / 神经网络克隆） ---- */
   if (p === "/api/profiles" && method === "GET") {
     return sendJson(res, 200, { profiles: profiles.map(publicProfile) });
   }
   if (p === "/api/profiles" && method === "POST") {
+    const kind = (url.searchParams.get("kind") || "acoustic").trim();
+    if (kind !== "acoustic" && kind !== "neural") {
+      return sendJson(res, 400, { error: `不支持的画像类型：${kind}` });
+    }
     let raw;
     try {
       raw = await readRawBody(req, MAX_AUDIO_BODY);
@@ -372,6 +437,38 @@ async function handleApi(req, res, url) {
     fs.writeFileSync(tmpFile, raw);
     try {
       const name = (url.searchParams.get("name") || "").trim().slice(0, 40) || "我的声音";
+
+      if (kind === "neural") {
+        const transcript = (url.searchParams.get("transcript") || "").trim();
+        if (!transcript) return sendJson(res, 400, { error: "请填写参考录音对应的文字稿（需与录音内容一致）" });
+        const apiKey = resolveKey(headerKey(req));
+        const created = await createNeuralVoice({
+          apiKey,
+          audioBuffer: raw,
+          fileName: `reference.${ext}`,
+          mime: contentType || "audio/mpeg",
+          transcript,
+          model: NEURAL_MODEL,
+        });
+        const id = crypto.randomUUID().slice(0, 8);
+        const sampleRel = `voice-samples/${id}.mp3`;
+        await saveSampleMp3(tmpFile, path.join(DATA_DIR, sampleRel));
+        const profile = {
+          id,
+          kind: "neural",
+          name,
+          createdAt: new Date().toISOString(),
+          provider: NEURAL_PROVIDER,
+          model: created.model,
+          voiceUri: created.uri,
+          customName: created.customName,
+          sampleFile: sampleRel,
+        };
+        profiles.push(profile);
+        saveProfiles(profiles);
+        return sendJson(res, 201, publicProfile(profile));
+      }
+
       const profile = await learnVoiceProfile({
         audioFile: tmpFile,
         name,
@@ -379,10 +476,15 @@ async function handleApi(req, res, url) {
         dataDir: DATA_DIR,
         cacheFile: BASES_CACHE,
       });
+      profile.kind = "acoustic";
       profiles.push(profile);
       saveProfiles(profiles);
       return sendJson(res, 201, publicProfile(profile));
     } catch (e) {
+      if (kind === "neural") {
+        const status = e.code === "NEURAL_KEY_MISSING" ? 400 : [401, 403, 429].includes(e.status) ? e.status : 502;
+        return sendJson(res, status, { error: `神经网络克隆失败：${e.message}` });
+      }
       return sendJson(res, 400, { error: `声音学习失败：${e.message}` });
     } finally {
       fs.rmSync(tmpFile, { force: true });
@@ -436,19 +538,20 @@ async function handleApi(req, res, url) {
 
   if (p === "/api/jobs" && method === "POST") {
     const body = await readBody(req);
+    const neuralKey = headerKey(req) || undefined;
     const created = [];
     if (Array.isArray(body?.items)) {
       if (!body.items.length) return sendJson(res, 400, { error: "批量列表不能为空" });
       for (const it of body.items) {
         try {
-          created.push(jobSummary(submit({ text: it.text, name: it.name, params: { ...body.params, ...it.params } })));
+          created.push(jobSummary(submit({ text: it.text, name: it.name, params: { ...body.params, ...it.params }, neuralKey })));
         } catch (e) {
           return sendJson(res, 400, { error: `第 ${created.length + 1} 条：${e.message}` });
         }
       }
     } else {
       try {
-        created.push(jobSummary(submit({ text: body?.text, name: body?.name, params: body?.params })));
+        created.push(jobSummary(submit({ text: body?.text, name: body?.name, params: body?.params, neuralKey })));
       } catch (e) {
         return sendJson(res, 400, { error: e.message });
       }
@@ -482,6 +585,7 @@ async function handleApi(req, res, url) {
     }
     if (action === "retry" && method === "POST") {
       const fresh = makeJob({ text: job.text, name: job.name, params: job.params });
+      attachKey(fresh, headerKey(req));
       history.push(fresh);
       queue.add(fresh);
       saveHistory(HISTORY_FILE, history);
@@ -490,6 +594,7 @@ async function handleApi(req, res, url) {
     if (!action && method === "DELETE") {
       if (job.status === "running") return sendJson(res, 400, { error: "进行中的任务不能删除，请先取消" });
       queue.cancel(id);
+      jobKeys.delete(id);
       const idx = history.findIndex((j) => j.id === id);
       if (idx !== -1) history.splice(idx, 1);
       fs.rmSync(path.join(WORK_DIR, id), { recursive: true, force: true });

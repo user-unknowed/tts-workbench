@@ -2,20 +2,16 @@ import fs from "fs";
 import path from "path";
 import { execFile } from "child_process";
 import { promisify } from "util";
-import { createRequire } from "module";
+import { getTool } from "./bin.js";
 
-const require = createRequire(import.meta.url);
 const execFileAsync = promisify(execFile);
-
-export const FFMPEG = require("@ffmpeg-installer/ffmpeg").path;
-export const FFPROBE = require("@ffprobe-installer/ffprobe").path;
 
 // 单次 ffmpeg 命令的输入数量上限，避免 Windows 命令行长度限制
 const CHUNK_SIZE = 24;
 
 export async function probe(file) {
   const { stdout } = await execFileAsync(
-    FFPROBE,
+    getTool("ffprobe").path,
     [
       "-v",
       "error",
@@ -159,13 +155,14 @@ export async function build({ clips, gap, paraExtra, atempo = 1, eq = null, outF
     const baseArgs = ["-y", "-hide_banner", "-loglevel", "error", ...inputs];
     const encodeArgs = ["-c:a", "pcm_s16le", "-ar", String(sr), "-ac", String(ch), chunkFile];
 
+    const ffmpegBin = getTool("ffmpeg").path;
     if (parts.length > 1) {
       chains.push(`${parts.join("")}concat=n=${parts.length}:v=0:a=1[c]`);
-      await execFileAsync(FFMPEG, [...baseArgs, "-filter_complex", chains.join(";"), "-map", "[c]", ...encodeArgs], {
+      await execFileAsync(ffmpegBin, [...baseArgs, "-filter_complex", chains.join(";"), "-map", "[c]", ...encodeArgs], {
         maxBuffer: 1 << 26,
       });
     } else {
-      await execFileAsync(FFMPEG, [...baseArgs, ...encodeArgs], { maxBuffer: 1 << 26 });
+      await execFileAsync(ffmpegBin, [...baseArgs, ...encodeArgs], { maxBuffer: 1 << 26 });
     }
     chunkFiles.push(chunkFile);
   }
@@ -186,7 +183,7 @@ export async function build({ clips, gap, paraExtra, atempo = 1, eq = null, outF
   }
 
   await execFileAsync(
-    FFMPEG,
+    getTool("ffmpeg").path,
     [
       "-y",
       "-hide_banner",

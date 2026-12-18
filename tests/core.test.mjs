@@ -3,11 +3,15 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import http from "node:http";
+import { spawnSync } from "node:child_process";
 
 import { analyze, strip, splitSentences, estimateDuration } from "../core/text.js";
 import { normalizeParams, defaultParams } from "../core/params.js";
 import { computeGap } from "../core/audio.js";
+import { ensureExecutable } from "../core/bin.js";
 import { parseWav, analyzeSamples, fitVoice, CANDIDATE_VOICES } from "../core/voiceprint.js";
+import { createNeuralVoice, synthesizeNeuralClip, mapNeuralError, resolveKey } from "../core/neuralclone.js";
 import {
   sanitizeName,
   resolveTargetPath,
@@ -277,6 +281,162 @@ test("voiceprint：fitVoice 按性别与基频匹配音色并给出音高/均衡
   const deep = fitVoice({ gender: "male", f0: 80, centroidHz: 1500, syllableRate: 3.0 });
   assert.ok(deep.pitchSemitones >= -6 && deep.pitchSemitones <= 0);
   assert.ok(deep.eq.treble <= 0 && deep.eq.bass >= 0);
+});
+
+test("bin：缺少执行位时可自动修复——chmod 原路径或复制到临时目录", { skip: process.platform === "win32" }, () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tts-bin-"));
+  const script = path.join(dir, "fake-tool");
+  fs.writeFileSync(script, "#!/bin/sh\necho ok\n");
+  fs.chmodSync(script, 0o644);
+  const cacheDir = path.join(dir, "cache");
+
+  // 情况 1：原路径可 chmod → 直接修复
+  const r1 = ensureExecutable(script, { cacheDir, binName: "fake-tool", verify: (p) => spawnSync(p, ["-version"], { stdio: "ignore" }).status === 0 });
+  assert.equal(r1.mode, "chmod");
+  assert.equal(r1.path, script);
+
+  // 情况 2：原路径无论如何都不可执行 → 复制到缓存目录后成功
+  fs.chmodSync(script, 0o644);
+  const marker = path.join(cacheDir, "fake-tool");
+  const r2 = ensureExecutable(script, {
+    cacheDir,
+    binName: "fake-tool",
+    verify: (p) => path.resolve(p) === path.resolve(marker) && spawnSync(p, ["-version"], { stdio: "ignore" }).status === 0,
+  });
+  assert.equal(r2.mode, "copied");
+  assert.equal(r2.path, marker);
+  assert.ok(fs.existsSync(marker));
+
+  // 情况 3：始终不可执行 → 抛出清晰错误
+  assert.throws(
+    () => ensureExecutable(script, { cacheDir, binName: "fake-tool-2", verify: () => false }),
+    /无法让 fake-tool 可执行/
+  );
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("neuralclone：Key 解析与错误映射", () => {
+  const prev = process.env.SILICONFLOW_API_KEY;
+  delete process.env.SILICONFLOW_API_KEY;
+  try {
+    assert.throws(() => resolveKey(""), /未配置神经克隆 API Key/);
+    assert.equal(resolveKey("  sk-abc  "), "sk-abc");
+    process.env.SILICONFLOW_API_KEY = "sk-env";
+    assert.equal(resolveKey(""), "sk-env");
+    assert.equal(resolveKey("sk-header"), "sk-header");
+  } finally {
+    if (prev === undefined) delete process.env.SILICONFLOW_API_KEY;
+    else process.env.SILICONFLOW_API_KEY = prev;
+  }
+  assert.match(mapNeuralError(401, '{"message":"Invalid token"}').message, /API Key 无效/);
+  assert.match(mapNeuralError(403, "Forbidden").message, /同一账号 Key/);
+  assert.match(mapNeuralError(404, "not found").message, /重新克隆/);
+  assert.match(mapNeuralError(429, "{}").message, /稍后再试/);
+  assert.match(mapNeuralError(400, '{"message":"bad text"}').message, /bad text/);
+  assert.equal(mapNeuralError(401, "").retryable, false);
+  assert.equal(mapNeuralError(503, "").retryable, true);
+});
+
+test("neuralclone：上传参考音频与合成请求（本地 mock 服务）", async () => {
+  const requests = [];
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const body = Buffer.concat(chunks);
+      requests.push({ url: req.url, method: req.method, headers: req.headers, body });
+      if (req.url === "/v1/uploads/audio/voice") {
+        if (req.headers.authorization !== "Bearer test-key") {
+          res.writeHead(401, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ message: "Invalid token" }));
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ uri: "speech:wb_test:1:2" }));
+        return;
+      }
+      if (req.url === "/v1/audio/speech") {
+        let j = {};
+        try {
+          j = JSON.parse(body.toString("utf8"));
+        } catch {
+          // ignore
+        }
+        if (j.voice === "bad-uri") {
+          res.writeHead(403, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ message: "Forbidden" }));
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "audio/mpeg" });
+        res.end(Buffer.from("ID3FAKEMP3"));
+        return;
+      }
+      res.writeHead(404);
+      res.end("not found");
+    });
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tts-neural-"));
+  try {
+    const created = await createNeuralVoice({
+      apiKey: "test-key",
+      audioBuffer: Buffer.from("fake-audio-bytes"),
+      fileName: "ref.mp3",
+      mime: "audio/mpeg",
+      transcript: "这是一段参考文字",
+      baseUrl,
+    });
+    assert.equal(created.uri, "speech:wb_test:1:2");
+    assert.match(created.customName, /^wb_[0-9a-f]+$/);
+
+    const up = requests.find((r) => r.url === "/v1/uploads/audio/voice");
+    assert.equal(up.method, "POST");
+    assert.equal(up.headers.authorization, "Bearer test-key");
+    const form = up.body.toString("utf8");
+    assert.match(form, /FunAudioLLM\/CosyVoice2-0\.5B/);
+    assert.match(form, /name="customName"/);
+    assert.match(form, /name="text"/);
+    assert.match(form, /这是一段参考文字/);
+    assert.match(form, /filename="ref\.mp3"/);
+
+    await assert.rejects(
+      () => createNeuralVoice({ apiKey: "wrong-key", audioBuffer: Buffer.from("x"), transcript: "t", baseUrl }),
+      /API Key 无效/
+    );
+    await assert.rejects(
+      () => createNeuralVoice({ apiKey: "test-key", audioBuffer: Buffer.from("x"), transcript: "  ", baseUrl }),
+      /文字稿/
+    );
+
+    const out = path.join(dir, "a.mp3");
+    const clip = await synthesizeNeuralClip({
+      apiKey: "test-key",
+      voiceUri: created.uri,
+      text: "你好，世界。",
+      speed: 1.2,
+      outFile: out,
+      baseUrl,
+    });
+    assert.equal(clip.bytes, "ID3FAKEMP3".length);
+    assert.equal(fs.readFileSync(out, "utf8"), "ID3FAKEMP3");
+    const speech = requests.filter((r) => r.url === "/v1/audio/speech").pop();
+    const payload = JSON.parse(speech.body.toString("utf8"));
+    assert.equal(payload.model, "FunAudioLLM/CosyVoice2-0.5B");
+    assert.equal(payload.voice, "speech:wb_test:1:2");
+    assert.equal(payload.input, "你好，世界。");
+    assert.equal(payload.response_format, "mp3");
+    assert.equal(payload.stream, false);
+    assert.equal(payload.speed, 1.2);
+
+    await assert.rejects(
+      () => synthesizeNeuralClip({ apiKey: "test-key", voiceUri: "bad-uri", text: "x", outFile: out, baseUrl }),
+      /同一账号 Key/
+    );
+  } finally {
+    server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("依赖方向：core/ 不引用 web/ 或 server/，且已移除审查模块", () => {

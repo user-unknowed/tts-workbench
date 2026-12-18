@@ -4,7 +4,7 @@ import crypto from "crypto";
 import { execFile } from "child_process";
 import { promisify } from "util";
 
-import { FFMPEG } from "./audio.js";
+import { getTool } from "./bin.js";
 import { parseWav, analyzeSamples, fitVoice, CANDIDATE_VOICES } from "./voiceprint.js";
 import { synthesizeProbe } from "./tts.js";
 import { writeJsonAtomic } from "./archive.js";
@@ -19,8 +19,18 @@ let inflightBases = null;
 /** 解码任意音频为 16kHz 单声道 16bit WAV（最多取前 60 秒） */
 export async function decodeToWav(inputFile, wavFile) {
   await execFileAsync(
-    FFMPEG,
+    getTool("ffmpeg").path,
     ["-y", "-hide_banner", "-loglevel", "error", "-i", inputFile, "-t", "60", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", wavFile],
+    { maxBuffer: 1 << 26 }
+  );
+}
+
+/** 生成 30 秒内的单声道 MP3 试听样本 */
+export async function saveSampleMp3(inputFile, outFile) {
+  fs.mkdirSync(path.dirname(outFile), { recursive: true });
+  await execFileAsync(
+    getTool("ffmpeg").path,
+    ["-y", "-hide_banner", "-loglevel", "error", "-i", inputFile, "-t", "30", "-ac", "1", "-ar", "24000", "-b:a", "64k", outFile],
     { maxBuffer: 1 << 26 }
   );
 }
@@ -97,13 +107,8 @@ export async function learnVoiceProfile({ audioFile, name, workDir, dataDir, cac
     const fit = fitVoice(metrics, bases);
 
     const samplesDir = path.join(dataDir, "voice-samples");
-    fs.mkdirSync(samplesDir, { recursive: true });
     const samplePath = path.join(samplesDir, `${id}.mp3`);
-    await execFileAsync(
-      FFMPEG,
-      ["-y", "-hide_banner", "-loglevel", "error", "-i", audioFile, "-t", "30", "-ac", "1", "-ar", "24000", "-b:a", "64k", samplePath],
-      { maxBuffer: 1 << 26 }
-    );
+    await saveSampleMp3(audioFile, samplePath);
 
     return {
       id,

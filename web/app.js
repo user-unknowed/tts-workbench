@@ -27,6 +27,7 @@
   }
 
   const STORAGE_KEY = "tts-workbench-prefs-v1";
+  const NEURAL_KEY_STORE = "tts-neural-key";
   const DEFAULT_PARAMS = {
     voice: "zh-CN-YunxiNeural",
     profileId: null,
@@ -53,7 +54,8 @@
     params: { ...DEFAULT_PARAMS },
     pollTimer: null,
     submitting: false,
-    learn: { blob: null, url: "", mediaRecorder: null, recording: false, seconds: 0, timer: null, busy: false },
+    learn: { blob: null, url: "", mediaRecorder: null, recording: false, seconds: 0, timer: null, busy: false, mode: "acoustic", transcript: "" },
+    neural: { key: "", config: null },
   };
 
   /* ---------------- 工具 ---------------- */
@@ -71,6 +73,7 @@
 
   async function api(path, options = {}) {
     const init = { ...options, headers: { ...(options.headers || {}) } };
+    if (state.neural.key && !init.headers["x-neural-api-key"]) init.headers["x-neural-api-key"] = state.neural.key;
     if (options.body && typeof options.body !== "string") {
       init.headers["Content-Type"] = "application/json";
       init.body = JSON.stringify(options.body);
@@ -150,6 +153,27 @@
       if (raw?.params) state.params = { ...DEFAULT_PARAMS, ...raw.params, outputDir: raw.params.outputDir || "" };
     } catch {
       // 忽略
+    }
+    try {
+      state.neural.key = localStorage.getItem(NEURAL_KEY_STORE) || "";
+    } catch {
+      // 忽略
+    }
+  }
+  function saveNeuralKey(value) {
+    state.neural.key = String(value || "").trim();
+    try {
+      if (state.neural.key) localStorage.setItem(NEURAL_KEY_STORE, state.neural.key);
+      else localStorage.removeItem(NEURAL_KEY_STORE);
+    } catch {
+      // 忽略
+    }
+  }
+  async function loadNeuralConfig() {
+    try {
+      state.neural.config = await api("/api/neural/config");
+    } catch {
+      state.neural.config = null;
     }
   }
 
@@ -312,12 +336,16 @@
       ? state.presets.map((x) => `<option value="${esc(x.id)}">${esc(x.name)}</option>`).join("")
       : `<option value="">（暂无预设）</option>`;
     const activeProfile = state.profiles.find((x) => x.id === p.profileId) || null;
+    const profileLabel = (x) => {
+      if (x.kind === "neural") {
+        const model = String((x.neural && x.neural.model) || "FunAudioLLM/CosyVoice2-0.5B").split("/").pop();
+        return `${x.name}（神经克隆 · ${model}）`;
+      }
+      return `${x.name}（${x.fit.friendlyName}${x.fit.pitch ? " · 音高 " + x.fit.pitch : ""}）`;
+    };
     const profileOpts = [
       `<option value="">不使用画像（手动选音色）</option>`,
-      ...state.profiles.map(
-        (x) =>
-          `<option value="${esc(x.id)}"${x.id === p.profileId ? " selected" : ""}>${esc(x.name)}（${esc(x.fit.friendlyName)}${x.fit.pitch ? " · 音高 " + x.fit.pitch : ""}）</option>`
-      ),
+      ...state.profiles.map((x) => `<option value="${esc(x.id)}"${x.id === p.profileId ? " selected" : ""}>${esc(profileLabel(x))}</option>`),
     ].join("");
     const s = statsHtml();
 
@@ -381,9 +409,11 @@
               <label for="profile-select">声音画像（学习到的声音）</label>
               <select id="profile-select">${profileOpts}</select>
               ${
-                activeProfile
-                  ? `<div class="hint">自动匹配：${esc(activeProfile.fit.friendlyName)}（${activeProfile.fit.gender === "male" ? "男声" : "女声"}）· 音高 ${activeProfile.fit.pitch ?? "原声"} · 均衡 低音 ${activeProfile.fit.eq.bass}dB / 高音 ${activeProfile.fit.eq.treble}dB · 建议倍速 ${activeProfile.fit.rateHint}×</div>`
-                  : `<div class="hint">到「声音学习」上传或录制一段人声即可创建画像。</div>`
+                activeProfile && activeProfile.kind === "neural"
+                  ? `<div class="hint">神经克隆：硅基流动 ${esc(String((activeProfile.neural && activeProfile.neural.model) || "FunAudioLLM/CosyVoice2-0.5B").split("/").pop())}。合成时需使用创建该音色的同一账号 API Key（已保存在本机浏览器则自动携带，或由站点默认 Key 提供）。</div>`
+                  : activeProfile
+                    ? `<div class="hint">自动匹配：${esc(activeProfile.fit.friendlyName)}（${activeProfile.fit.gender === "male" ? "男声" : "女声"}）· 音高 ${activeProfile.fit.pitch ?? "原声"} · 均衡 低音 ${activeProfile.fit.eq.bass}dB / 高音 ${activeProfile.fit.eq.treble}dB · 建议倍速 ${activeProfile.fit.rateHint}×</div>`
+                    : `<div class="hint">到「声音学习」上传或录制一段人声即可创建画像。</div>`
               }
             </div>
             <div class="form-grid">
@@ -452,7 +482,9 @@
       const id = e.target.value || null;
       state.params.profileId = id;
       const prof = state.profiles.find((x) => x.id === id);
-      if (prof) {
+      if (prof && prof.kind === "neural") {
+        state.params.rate = 1;
+      } else if (prof && prof.fit) {
         state.params.voice = prof.fit.voice;
         state.params.rate = prof.fit.rateHint;
       }
@@ -802,17 +834,29 @@
 
   function renderProfiles(main) {
     const l = state.learn;
+    const n = state.neural;
+    const cfg = n.config || { provider: "siliconflow", model: "FunAudioLLM/CosyVoice2-0.5B", hasServerKey: false };
+    const modelShort = String(cfg.model || "FunAudioLLM/CosyVoice2-0.5B").split("/").pop();
+    const isNeural = l.mode === "neural";
     main.innerHTML = `
       <div class="view-head">
         <div>
           <h1 class="view-title">声音学习</h1>
-          <div class="view-sub">上传或录制一段清晰人声（建议 5~30 秒、尽量无背景噪声），系统分析音高、语速与音色亮度，并匹配最接近的内置音色及音高/均衡调整。</div>
+          <div class="view-sub">上传或录制一段清晰人声，用「本地声学拟合」匹配内置音色，或用「神经网络克隆」直接复制声音（需 API Key）。</div>
         </div>
         <button class="btn" id="refresh-profiles-btn">${icon("refresh", 15)} 刷新</button>
       </div>
       <div class="card">
         <h2 class="card-title">${icon("mic", 16)} 学习新声音</h2>
-        <div class="banner info">${icon("alert", 15)}<span>本地声学音色拟合：分析录音的基频、语速、频谱亮度与响度，自动选择最接近的 Edge 音色并用音高、均衡、语速微调贴近原声。它不是神经网络声音克隆，不会变成与本人一模一样的声音。</span></div>
+        <div class="seg" id="learn-mode-seg" style="margin-bottom:12px">
+          <button type="button" data-learn-mode="acoustic"${!isNeural ? ' class="on"' : ""}>本地声学拟合</button>
+          <button type="button" data-learn-mode="neural"${isNeural ? ' class="on"' : ""}>神经网络克隆（CosyVoice2）</button>
+        </div>
+        ${
+          isNeural
+            ? `<div class="banner info">${icon("alert", 15)}<span>神经网络声音克隆：上传或录制 10~30 秒清晰人声，并填写与录音完全一致的文字稿，由硅基流动 ${esc(modelShort)} 创建自定义音色后合成朗读。参考音频与文字稿会发送到硅基流动；需要 API Key（新用户有免费额度，超出按量计费）。</span></div>`
+            : `<div class="banner info">${icon("alert", 15)}<span>本地声学音色拟合：分析录音的基频、语速、频谱亮度与响度，自动选择最接近的 Edge 音色并用音高、均衡、语速微调贴近原声。它不是神经网络声音克隆，不会变成与本人一模一样的声音。</span></div>`
+        }
         <div class="form-grid">
           <div class="field">
             <label for="profile-name">画像名称</label>
@@ -824,15 +868,29 @@
               <label class="btn" style="margin:0">${icon("upload", 15)} 选择音频文件<input id="profile-file" type="file" accept="audio/*" style="display:none" /></label>
               <button class="btn${l.recording ? " danger" : ""}" id="rec-btn" type="button">${icon(l.recording ? "stop" : "mic", 15)} ${l.recording ? `停止录音（${l.seconds}s）` : "开始录音"}</button>
             </div>
-            <div class="hint">支持 mp3 / wav / m4a / webm / ogg；仅分析前 60 秒。</div>
+            <div class="hint">支持 mp3 / wav / m4a / webm / ogg；${isNeural ? "建议 10~30 秒清晰人声，且文字稿需与录音逐字一致。" : "仅分析前 60 秒。"}</div>
           </div>
+          ${
+            isNeural
+              ? `<div class="field" style="grid-column:1/-1">
+                  <label for="neural-transcript">参考音频文字稿（必填）</label>
+                  <textarea id="neural-transcript" rows="2" placeholder="填写与录音完全一致的文字，例如：大家好，欢迎收听今天的节目……">${esc(l.transcript || "")}</textarea>
+                  <div class="hint">文字稿越准确，克隆音色越稳定；请确保与录音内容逐字一致。</div>
+                </div>
+                <div class="field" style="grid-column:1/-1">
+                  <label for="neural-key">硅基流动 API Key</label>
+                  <input id="neural-key" type="password" autocomplete="off" placeholder="${cfg.hasServerKey ? "站点已配置默认 Key，可留空" : "填写你的硅基流动 API Key（sk-...）"}" value="${esc(n.key || "")}" />
+                  <div class="hint">仅保存在本机浏览器 localStorage，不会写入服务器历史或画像；${cfg.hasServerKey ? "本站已配置默认 Key，留空即使用默认 Key。" : "可在 cloud.siliconflow.cn 获取 API Key。"}</div>
+                </div>`
+              : ""
+          }
           <div class="field" style="grid-column:1/-1">
             <label>试听所选录音</label>
             ${l.url ? `<audio controls src="${l.url}"></audio>` : `<div class="hint">还没有选择或录制录音。</div>`}
           </div>
         </div>
         <div class="btn-row" style="margin-top:12px">
-          <button class="btn primary" id="learn-btn"${l.busy || !l.blob ? " disabled" : ""}>${icon("check", 15)} ${l.busy ? "正在学习…" : "开始学习"}</button>
+          <button class="btn primary" id="learn-btn"${l.busy || !l.blob ? " disabled" : ""}>${icon("check", 15)} ${l.busy ? (isNeural ? "正在克隆…" : "正在学习…") : isNeural ? "开始克隆" : "开始学习"}</button>
           <button class="btn ghost" id="learn-clear-btn"${l.url ? "" : " disabled"}>清除选择</button>
         </div>
       </div>
@@ -842,20 +900,25 @@
           state.profiles.length
             ? `<div class="preset-list">
                 ${state.profiles
-                  .map(
-                    (x) => `<div class="preset-item">
+                  .map((x) => {
+                    const isNeuralProfile = x.kind === "neural";
+                    const model = String((x.neural && x.neural.model) || "FunAudioLLM/CosyVoice2-0.5B");
+                    const detail = isNeuralProfile
+                      ? `<div class="preset-desc"><span class="badge">神经克隆</span> 硅基流动 · ${esc(model)}（零样本，需创建时的同一账号 API Key）</div>`
+                      : `<div class="preset-desc">基频 ${x.metrics.f0} Hz（${x.metrics.f0Low}~${x.metrics.f0High} Hz，${x.metrics.gender === "male" ? "男声" : "女声"}）· 语速 ${x.metrics.syllableRate} 音节/秒 · 亮度 ${x.metrics.centroidHz} Hz · 响度 ${x.metrics.rmsDb} dB</div>
+                        <div class="preset-desc">匹配：${esc(fitSummary(x.fit))}</div>`;
+                    return `<div class="preset-item">
                       <div style="min-width:0;flex:1">
                         <div class="preset-name">${esc(x.name)}</div>
-                        <div class="preset-desc">基频 ${x.metrics.f0} Hz（${x.metrics.f0Low}~${x.metrics.f0High} Hz，${x.metrics.gender === "male" ? "男声" : "女声"}）· 语速 ${x.metrics.syllableRate} 音节/秒 · 亮度 ${x.metrics.centroidHz} Hz · 响度 ${x.metrics.rmsDb} dB</div>
-                        <div class="preset-desc">匹配：${esc(fitSummary(x.fit))}</div>
+                        ${detail}
                       </div>
                       <div class="preset-actions">
                         <audio controls preload="none" src="/api/profiles/${x.id}/sample" style="width:170px;height:32px"></audio>
                         <button class="btn sm" data-prof-use="${x.id}">用它新建任务</button>
                         <button class="btn sm danger" data-prof-del="${x.id}">${icon("trash", 13)} 删除</button>
                       </div>
-                    </div>`
-                  )
+                    </div>`;
+                  })
                   .join("")}
               </div>`
             : `<div class="empty">还没有声音画像。选一段录音并点击「开始学习」。</div>`
@@ -867,7 +930,17 @@
       await loadProfiles();
       renderProfiles(main);
     });
+    $("#learn-mode-seg").addEventListener("click", (e) => {
+      const btn = e.target.closest("button[data-learn-mode]");
+      if (!btn) return;
+      l.mode = btn.dataset.learnMode;
+      renderProfiles(main);
+    });
     $("#profile-name").addEventListener("input", (e) => (l.name = e.target.value));
+    const transcriptEl = $("#neural-transcript");
+    if (transcriptEl) transcriptEl.addEventListener("input", (e) => (l.transcript = e.target.value));
+    const keyEl = $("#neural-key");
+    if (keyEl) keyEl.addEventListener("input", (e) => saveNeuralKey(e.target.value));
     $("#profile-file").addEventListener("change", (e) => {
       const f = e.target.files && e.target.files[0];
       if (!f) return;
@@ -927,23 +1000,34 @@
     });
     $("#learn-btn").addEventListener("click", async () => {
       if (!l.blob || l.busy) return;
+      const neuralMode = l.mode === "neural";
+      if (neuralMode) {
+        if (!(l.transcript || "").trim()) return toast("请填写参考录音对应的文字稿（需与录音内容一致）", true);
+        const hasKey = !!(n.key || "").trim() || !!(n.config && n.config.hasServerKey);
+        if (!hasKey) return toast("请填写硅基流动 API Key（站点未配置默认 Key）", true);
+      }
       l.busy = true;
       renderProfiles(main);
       try {
         const name = (l.name || "").trim() || `我的声音_${new Date().toISOString().slice(0, 10)}`;
-        const res = await fetch(`/api/profiles?name=${encodeURIComponent(name)}`, {
-          method: "POST",
-          headers: { "Content-Type": l.blob.type || "application/octet-stream" },
-          body: l.blob,
-        });
+        let url;
+        const headers = { "Content-Type": l.blob.type || "application/octet-stream" };
+        if (neuralMode) {
+          url = `/api/profiles?kind=neural&name=${encodeURIComponent(name)}&transcript=${encodeURIComponent(l.transcript.trim())}`;
+          if ((n.key || "").trim()) headers["x-neural-api-key"] = n.key.trim();
+        } else {
+          url = `/api/profiles?name=${encodeURIComponent(name)}`;
+        }
+        const res = await fetch(url, { method: "POST", headers, body: l.blob });
         const data = await res.json().catch(() => null);
-        if (!res.ok) throw new Error(data && data.error ? data.error : `学习失败（${res.status}）`);
+        if (!res.ok) throw new Error(data && data.error ? data.error : `${neuralMode ? "克隆" : "学习"}失败（${res.status}）`);
         state.profiles.push(data);
         if (l.url) URL.revokeObjectURL(l.url);
         l.blob = null;
         l.url = "";
         l.name = "";
-        toast(`学习完成：已匹配 ${data.fit.friendlyName}`);
+        l.transcript = "";
+        toast(neuralMode ? `神经克隆完成：${data.name}（${modelShort}）` : `学习完成：已匹配 ${data.fit.friendlyName}`);
       } catch (e) {
         toast(e.message, true);
       } finally {
@@ -955,7 +1039,11 @@
       btn.addEventListener("click", () => {
         const x = state.profiles.find((p) => p.id === btn.dataset.profUse);
         if (!x) return;
-        state.params = { ...state.params, profileId: x.id, voice: x.fit.voice, rate: x.fit.rateHint };
+        if (x.kind === "neural") {
+          state.params = { ...state.params, profileId: x.id, rate: 1 };
+        } else {
+          state.params = { ...state.params, profileId: x.id, voice: x.fit.voice, rate: x.fit.rateHint };
+        }
         savePrefs();
         state.view = "new";
         render();
@@ -1065,7 +1153,7 @@
   async function init() {
     loadPrefs();
     render();
-    await Promise.all([loadHealth(), loadVoices(), loadPresets(), loadProfiles()]);
+    await Promise.all([loadHealth(), loadVoices(), loadPresets(), loadProfiles(), loadNeuralConfig()]);
     await loadJobs();
     if (activeCount() > 0) ensurePolling();
     renderNav();
